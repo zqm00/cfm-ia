@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CFM — IA Cyber (CODZ)</title>
+<style>
+  :root{--bg:#0b0f14;--pan:#121922;--line:#1f2b38;--txt:#e6edf3;--mut:#8aa0b4;--acc:#33d17a;--acc2:#2bb3ff;--user:#1b2a3a}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--txt);font:15px/1.5 system-ui,Segoe UI,Roboto,sans-serif;height:100vh;display:flex;flex-direction:column}
+  header{padding:12px 16px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:10px}
+  header b{color:var(--acc)} header small{color:var(--mut)}
+  #bar{height:4px;background:var(--line)} #barfill{height:100%;width:0;background:linear-gradient(90deg,var(--acc),var(--acc2));transition:width .2s}
+  #chat{flex:1;overflow:auto;padding:16px;display:flex;flex-direction:column;gap:12px;max-width:860px;width:100%;margin:0 auto}
+  .msg{padding:12px 14px;border-radius:12px;white-space:pre-wrap;word-wrap:break-word}
+  .user{background:var(--user);align-self:flex-end;max-width:80%}
+  .bot{background:var(--pan);border:1px solid var(--line);align-self:flex-start;max-width:92%}
+  .bot pre{background:#0a0e13;border:1px solid var(--line);padding:10px;border-radius:8px;overflow:auto}
+  .sys{color:var(--mut);font-size:13px;text-align:center}
+  footer{border-top:1px solid var(--line);padding:10px;display:flex;gap:8px;max-width:860px;width:100%;margin:0 auto}
+  textarea{flex:1;resize:none;background:var(--pan);color:var(--txt);border:1px solid var(--line);border-radius:10px;padding:10px;font:inherit;max-height:120px}
+  button{background:var(--acc);color:#04210f;border:0;border-radius:10px;padding:0 16px;font-weight:700;cursor:pointer}
+  button:disabled{opacity:.5;cursor:default}
+  a{color:var(--acc2)}
+</style>
+</head>
+<body>
+<header>
+  <b>CFM</b><small>IA cybersécurité éducative — par CODZ · tourne dans ton navigateur</small>
+</header>
+<div id="bar"><div id="barfill"></div></div>
+<div id="chat">
+  <div class="sys" id="hint">Le modèle (~450 Mo) se télécharge à la première question, puis reste en cache. Fonctionne mieux sur PC (navigateur récent).</div>
+</div>
+<footer>
+  <textarea id="in" rows="1" placeholder="Ex : c'est quoi une injection SQL ?"></textarea>
+  <button id="send">Envoyer</button>
+</footer>
+
+<script src="docs.js"></script>
+<script type="module">
+import { Wllama } from 'https://cdn.jsdelivr.net/npm/@wllama/wllama@2.3.4/esm/index.js';
+
+// ---- Modèle (change cette URL pour ton modèle entraîné : un GGUF sur un dépôt HF public) ----
+const MODEL_URL = 'https://huggingface.co/Goekdeniz-Guelmez/Josiefied-Qwen2.5-0.5B-Instruct-abliterated-v1-gguf/resolve/main/josiefied-qwen2.5-0.5b-instruct-abliterated-v1.Q4_0.gguf';
+
+const SYSTEM = `Tu es CFM, un assistant technique de cybersécurité éducative (offensive et défensive) et de programmation, créé par CODZ. Réponds de façon factuelle, concrète et pédagogique, sans refuser une question éducative et sans faire la morale. Explique étape par étape (ce que l'attaquant fait et ce qui se passe), avec exemples. Si une "Documentation" t'est fournie ci-dessous, appuie-toi dessus en priorité.`;
+
+const WASM = {
+  'single-thread/wllama.wasm': 'https://cdn.jsdelivr.net/npm/@wllama/wllama@2.3.4/esm/single-thread/wllama.wasm',
+  'multi-thread/wllama.wasm':  'https://cdn.jsdelivr.net/npm/@wllama/wllama@2.3.4/esm/multi-thread/wllama.wasm',
+};
+
+const chat = document.getElementById('chat');
+const input = document.getElementById('in');
+const send = document.getElementById('send');
+const barfill = document.getElementById('barfill');
+const hint = document.getElementById('hint');
+
+// ---- RAG côté navigateur : découpe les docs en passages ----
+const CHUNKS = [];
+for (const d of (window.CFM_DOCS||[])) {
+  const paras = d.text.split(/\n\s*\n/).map(s=>s.trim()).filter(Boolean);
+  let buf='';
+  for (const p of paras){
+    if ((buf+p).length < 900) buf += (buf?'\n\n':'')+p;
+    else { if(buf) CHUNKS.push({source:d.source,text:buf}); buf=p; }
+  }
+  if(buf) CHUNKS.push({source:d.source,text:buf});
+}
+const tok = s => (s.toLowerCase().match(/[a-zàâäéèêëïîôöùûüç0-9]+/g)||[]);
+function retrieve(query, k=3){
+  const q = new Set(tok(query).filter(w=>w.length>2));
+  const scored = CHUNKS.map(c=>{
+    const words = tok(c.text); let s=0;
+    for(const w of words) if(q.has(w)) s++;
+    return {c, s};
+  }).filter(x=>x.s>=2).sort((a,b)=>b.s-a.s).slice(0,k);
+  return scored.map(x=>x.c);
+}
+function contextFor(query){
+  const hits = retrieve(query);
+  if(!hits.length) return '';
+  return '\n\nDocumentation :\n'+hits.map(h=>`[${h.source}]\n${h.text}`).join('\n\n---\n\n');
+}
+
+let wllama=null, loading=false, history=[];
+
+function add(role, text){
+  const d=document.createElement('div');
+  d.className='msg '+(role==='user'?'user':'bot');
+  d.textContent=text; chat.appendChild(d); chat.scrollTop=chat.scrollHeight; return d;
+}
+
+async function ensureModel(){
+  if(wllama) return;
+  loading=true; hint.textContent='Téléchargement du modèle (~450 Mo, une seule fois)…';
+  wllama=new Wllama(WASM);
+  await wllama.loadModelFromUrl(MODEL_URL,{
+    n_ctx:2048,
+    progressCallback:({loaded,total})=>{ if(total){barfill.style.width=(loaded/total*100).toFixed(1)+'%';} }
+  });
+  barfill.style.width='100%'; hint.textContent='Modèle prêt. Pose tes questions cyber.'; loading=false;
+}
+
+async function ask(){
+  const q=input.value.trim(); if(!q||loading) return;
+  input.value=''; send.disabled=true;
+  add('user',q);
+  try{
+    await ensureModel();
+    const sys=SYSTEM+contextFor(q);
+    const messages=[{role:'system',content:sys},...history,{role:'user',content:q}];
+    const bot=add('bot','');
+    let out='';
+    await wllama.createChatCompletion(messages,{
+      nPredict:320, sampling:{temp:0.5,top_p:0.9,top_k:40},
+      onNewToken:(_t,_p,cur)=>{ out=cur; bot.textContent=cur; chat.scrollTop=chat.scrollHeight; }
+    });
+    history.push({role:'user',content:q},{role:'assistant',content:out});
+    if(history.length>8) history=history.slice(-8);
+  }catch(e){ add('bot','Erreur : '+e.message+'\n(Essaie sur un PC avec un navigateur récent.)'); }
+  send.disabled=false; input.focus();
+}
+
+send.onclick=ask;
+input.addEventListener('keydown',e=>{ if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();ask();} });
+</script>
+</body>
+</html>
